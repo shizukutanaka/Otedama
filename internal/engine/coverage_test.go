@@ -2021,10 +2021,16 @@ func TestRunArbitrationLoop_SwitchMetrics(t *testing.T) {
 		log:       func(_, _ string) {},
 	}
 
-	go runArbitrationLoop(ctx, &opts)
+	done := make(chan struct{})
+	go func() {
+		runArbitrationLoop(ctx, &opts)
+		close(done)
+	}()
 
 	// Wait for first tick (assigns cpu-0 → streamA, sets prevAlloc).
-	time.Sleep(40 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "initial streamA allocation", func() bool {
+		return m.arbitrationExpectedYieldSatsPerSec.Value() == 100
+	})
 
 	// Inject streamB with much higher yield — well above hysteresis threshold.
 	quoteCh <- provider.Quote{
@@ -2035,9 +2041,14 @@ func TestRunArbitrationLoop_SwitchMetrics(t *testing.T) {
 	}
 
 	// Wait for second tick (cpu-0 switches to streamB → SwitchedFromID set).
-	time.Sleep(40 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "streamB quote to enter the stream map", func() bool {
+		return streamMapHasKey(mu, streamMap, "streamB:cpu-0")
+	})
+	waitForTestCondition(t, 2*time.Second, "stream switch metric", func() bool {
+		return m.arbitrationSwitches.Value() > 0
+	})
 	cancel()
-	time.Sleep(10 * time.Millisecond) // drain goroutine
+	<-done
 
 	if got := m.arbitrationSwitches.Value(); got == 0 {
 		t.Error("expected arbitrationSwitches > 0 after stream switch")
@@ -2083,10 +2094,16 @@ func TestRunArbitrationLoop_HoldMetrics(t *testing.T) {
 		log:       func(_, _ string) {},
 	}
 
-	go runArbitrationLoop(ctx, &opts)
+	done := make(chan struct{})
+	go func() {
+		runArbitrationLoop(ctx, &opts)
+		close(done)
+	}()
 
 	// Wait for first tick (assigns cpu-0 → streamA at yield=300).
-	time.Sleep(40 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "initial streamA allocation", func() bool {
+		return m.arbitrationExpectedYieldSatsPerSec.Value() == 300
+	})
 
 	// Inject streamB at yield=305: threshold = 300*1.05 = 315 > 305 → Held.
 	quoteCh <- provider.Quote{
@@ -2097,9 +2114,14 @@ func TestRunArbitrationLoop_HoldMetrics(t *testing.T) {
 	}
 
 	// Wait for second tick (held on streamA, Held=true).
-	time.Sleep(40 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "streamB quote to enter the stream map", func() bool {
+		return streamMapHasKey(mu, streamMap, "streamB:cpu-0")
+	})
+	waitForTestCondition(t, 2*time.Second, "hysteresis hold metric", func() bool {
+		return m.arbitrationHolds.Value() > 0
+	})
 	cancel()
-	time.Sleep(10 * time.Millisecond) // drain goroutine
+	<-done
 
 	if got := m.arbitrationHolds.Value(); got == 0 {
 		t.Error("expected arbitrationHolds > 0 after hysteresis hold")

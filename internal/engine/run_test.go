@@ -2371,6 +2371,34 @@ func TestRunArbitrationLoop_ClosedQuoteChannelExits(t *testing.T) {
 	}
 }
 
+func waitForTestCondition(t *testing.T, timeout time.Duration, description string, condition func() bool) {
+	t.Helper()
+	if condition() {
+		return
+	}
+	poll := time.NewTicker(2 * time.Millisecond)
+	defer poll.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-poll.C:
+			if condition() {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", description)
+		}
+	}
+}
+
+func streamMapHasKey(mu *sync.Mutex, streamMap map[string]arbitration.Stream, key string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	_, ok := streamMap[key]
+	return ok
+}
+
 func TestRunArbitrationLoop_PublishesForegoneGauge(t *testing.T) {
 	// Verify the loop publishes otedama_arbitration_foregone_sats_per_second on
 	// each tick. With a single best stream the foregone cost is 0, so we pre-set
@@ -2408,7 +2436,13 @@ func TestRunArbitrationLoop_PublishesForegoneGauge(t *testing.T) {
 	}
 
 	// Wait for at least one tick to run Decide and publish.
-	time.Sleep(40 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "quote to enter the stream map", func() bool {
+		return streamMapHasKey(opts.streamsMu, opts.streamMap, "mining.stratum:cpu-0")
+	})
+	waitForTestCondition(t, 2*time.Second, "foregone and expected-yield gauges after an arbitration tick", func() bool {
+		return m.arbitrationForegoneSatsPerSec.Value() == 0 &&
+			m.arbitrationExpectedYieldSatsPerSec.Value() == 1000
+	})
 	cancel()
 
 	if got := m.arbitrationForegoneSatsPerSec.Value(); got != 0 {
@@ -2457,7 +2491,12 @@ func TestRunArbitrationLoop_PublishesDevicesIdleGauge(t *testing.T) {
 		Yield:            provider.Yield{SatsPerSecond: 1000, Confidence: 1.0},
 	}
 
-	time.Sleep(40 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "quote to enter the stream map", func() bool {
+		return streamMapHasKey(opts.streamsMu, opts.streamMap, "mining.stratum:cpu-0")
+	})
+	waitForTestCondition(t, 2*time.Second, "devices_idle gauge after an arbitration tick", func() bool {
+		return m.devicesIdle.Value() == 1
+	})
 	cancel()
 
 	if got := m.devicesIdle.Value(); got != 1 {
@@ -2505,18 +2544,26 @@ func TestRunArbitrationLoop_LogsIdleTransition(t *testing.T) {
 		Yield:            provider.Yield{SatsPerSecond: 1000, Confidence: 1.0},
 	}
 
+	countIdleLines := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		count := 0
+		for _, m := range logs {
+			if strings.Contains(m, "device(s) now idle") {
+				count++
+			}
+		}
+		return count
+	}
+
+	waitForTestCondition(t, 2*time.Second, "initial idle transition log", func() bool {
+		return countIdleLines() > 0
+	})
 	// Let several ticks run to confirm the idle line is logged once, not per tick.
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(5 * arbitrationInterval)
 	cancel()
 
-	mu.Lock()
-	defer mu.Unlock()
-	idleLines := 0
-	for _, m := range logs {
-		if strings.Contains(m, "device(s) now idle") {
-			idleLines++
-		}
-	}
+	idleLines := countIdleLines()
 	if idleLines != 1 {
 		t.Errorf("idle transition logged %d time(s), want exactly 1 (logs: %v)", idleLines, logs)
 	}
@@ -2546,7 +2593,9 @@ func TestRunArbitrationLoop_QuoteUpdatesStreamMap(t *testing.T) {
 	}
 
 	// Wait briefly for the goroutine to consume the quote.
-	time.Sleep(20 * time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "quote to enter the stream map", func() bool {
+		return streamMapHasKey(mu, streamMap, "mining.stratum:cpu-0")
+	})
 	cancel()
 
 	mu.Lock()
@@ -4008,7 +4057,9 @@ func TestSubmitLimiter_BurstThenRefill(t *testing.T) {
 		t.Fatal("take should fail once the burst is exhausted")
 	}
 	// After one refill interval a token is available again.
-	time.Sleep(submitRateInterval + 50*time.Millisecond)
+	waitForTestCondition(t, 2*time.Second, "submit limiter refill", func() bool {
+		return len(l.tokens) > 0
+	})
 	if !l.take() {
 		t.Fatal("take should succeed after a refill tick")
 	}

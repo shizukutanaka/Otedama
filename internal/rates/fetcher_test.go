@@ -893,14 +893,21 @@ func TestFetcher_Fetch_CoalescesConcurrentCalls(t *testing.T) {
 // which coalesces onto an in-flight fetch is released when its own context is
 // canceled, rather than being pinned to the leader's lifetime.
 func TestFetcher_Fetch_CoalescedCallerHonorsOwnContext(t *testing.T) {
-	// The leader's request takes ~200ms; a fixed delay (rather than an
-	// indefinite block) keeps the server's in-flight request bounded so the
-	// deferred srv.Close() cannot deadlock.
+	leaderStarted := make(chan struct{}, 1)
+	releaseLeader := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseLeader) }) }
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case leaderStarted <- struct{}{}:
+		default:
+		}
+		<-releaseLeader
 		fmt.Fprintf(w, `{"rate": 95000}`)
 	}))
 	defer srv.Close()
+	defer release()
 
 	f := &Fetcher{
 		fallback:   50000,
@@ -912,13 +919,16 @@ func TestFetcher_Fetch_CoalescedCallerHonorsOwnContext(t *testing.T) {
 		}},
 	}
 
-	// Leader starts a fetch that will block on the server for ~200ms.
 	leaderDone := make(chan struct{})
 	go func() {
 		_ = f.Fetch(context.Background())
 		close(leaderDone)
 	}()
-	time.Sleep(50 * time.Millisecond) // let the leader claim the in-flight slot
+	select {
+	case <-leaderStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader fetch did not reach the test server")
+	}
 
 	// A second caller with a short-deadline context must not block for the
 	// leader's full duration; it should return its own context error promptly.
@@ -933,6 +943,7 @@ func TestFetcher_Fetch_CoalescedCallerHonorsOwnContext(t *testing.T) {
 		t.Errorf("coalesced caller blocked %v, expected prompt (~30ms) context cancellation", elapsed)
 	}
 
+	release()
 	<-leaderDone // let the leader finish before the deferred srv.Close()
 }
 
