@@ -123,6 +123,64 @@ func TestWalletVerify_FallbackDecryptsWalletDat(t *testing.T) {
 	}
 }
 
+// A malformed fingerprint sidecar is not a fingerprint: it must neither be
+// echoed into terminal output nor shadow the authenticated wallet.dat when
+// the passphrase is available to establish the fingerprint from the seed.
+func TestWalletVerify_MalformedFingerprintNotTrusted(t *testing.T) {
+	dir := t.TempDir()
+	m := makeTestWallet(t, dir, "pw")
+	malformed := "\x1b[2J\x1b[Hfake"
+	if err := os.WriteFile(filepath.Join(dir, "wallet.fingerprint"), []byte(malformed), 0o600); err != nil {
+		t.Fatalf("write malformed fingerprint: %v", err)
+	}
+
+	t.Run("rejects without passphrase", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		code := cmdWallet([]string{"verify", "--data-dir", dir},
+			strings.NewReader(m.String()+"\n"), &out, &errBuf)
+		if code != exitRuntime {
+			t.Fatalf("exit code = %d, want %d", code, exitRuntime)
+		}
+		if !strings.Contains(errBuf.String(), "fingerprint is malformed") {
+			t.Fatalf("stderr %q missing malformed-fingerprint error", errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), malformed) {
+			t.Fatalf("stderr echoed untrusted fingerprint bytes: %q", errBuf.String())
+		}
+	})
+
+	t.Run("falls back to wallet.dat with passphrase", func(t *testing.T) {
+		t.Setenv("OTEDAMA_WALLET_PASSPHRASE", "pw")
+		var out, errBuf bytes.Buffer
+		code := cmdWallet([]string{"verify", "--data-dir", dir},
+			strings.NewReader(m.String()+"\n"), &out, &errBuf)
+		if code != exitOK {
+			t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, errBuf.String())
+		}
+		if strings.Contains(errBuf.String()+out.String(), malformed) {
+			t.Fatalf("output echoed untrusted fingerprint bytes: stdout=%q stderr=%q", out.String(), errBuf.String())
+		}
+	})
+}
+
+// A well-formed but stale sidecar is still only a cache. When the wallet
+// passphrase is available, verification must derive the fingerprint from
+// authenticated wallet.dat rather than trust the sidecar's claim.
+func TestWalletVerify_StaleWellFormedFingerprintDoesNotShadowWalletDat(t *testing.T) {
+	dir := t.TempDir()
+	m := makeTestWallet(t, dir, "pw")
+	if err := os.WriteFile(filepath.Join(dir, "wallet.fingerprint"), []byte("00000000"), 0o600); err != nil {
+		t.Fatalf("write stale fingerprint: %v", err)
+	}
+	t.Setenv("OTEDAMA_WALLET_PASSPHRASE", "pw")
+	var out, errBuf bytes.Buffer
+	code := cmdWallet([]string{"verify", "--data-dir", dir},
+		strings.NewReader(m.String()+"\n"), &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, errBuf.String())
+	}
+}
+
 // A verify run must never create a wallet: NewWalletManager's
 // create-when-absent contract would silently mint an empty wallet under a
 // path the user pointed at by mistake.

@@ -158,25 +158,57 @@ func cmdWalletVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 
 // walletFingerprint returns the stored wallet's public fingerprint, preferring
 // the wallet.fingerprint file written at creation (no decryption needed) and
-// falling back to unlocking wallet.dat with passphrase when the file is absent.
+// falling back to unlocking wallet.dat with passphrase when the file is absent
+// or malformed. A malformed sidecar is never echoed or compared: it is not a
+// fingerprint, and trusting it would let corrupted restore artifacts inject
+// terminal control bytes into the mismatch report or shadow the authenticated
+// wallet.dat.
 func walletFingerprint(dataDir, passphrase string, wl *lightning.WordList) (string, error) {
-	if raw, err := os.ReadFile(lightning.FingerprintFilePath(dataDir)); err == nil { // #nosec G703 -- path built from the user-owned datadir flag by design //nolint:gosec
-		return string(raw), nil
-	}
 	// Stat first: NewWalletManager's contract is "create when absent", which
 	// a verification command must never trigger.
 	if _, err := os.Stat(lightning.WalletFilePath(dataDir)); err != nil { // #nosec G703 -- path built from the user-owned datadir flag by design //nolint:gosec
 		return "", fmt.Errorf("no wallet found under %s", dataDir)
 	}
-	if passphrase == "" {
-		return "", fmt.Errorf("wallet.fingerprint is missing under %s; "+
-			"set OTEDAMA_WALLET_PASSPHRASE to verify against wallet.dat directly", dataDir)
+	// When the passphrase is available, the authenticated wallet.dat is the
+	// only trustworthy source. Even a well-formed sidecar may be stale after
+	// a manual restore or wallet replacement, so it must not shadow the seed.
+	if passphrase != "" {
+		wm, err := lightning.NewWalletManager(dataDir, passphrase, nil, wl)
+		if err != nil {
+			return "", err
+		}
+		return wm.Fingerprint(), nil
 	}
-	wm, err := lightning.NewWalletManager(dataDir, passphrase, nil, wl)
-	if err != nil {
-		return "", err
+
+	malformed := false
+	if raw, err := os.ReadFile(lightning.FingerprintFilePath(dataDir)); err == nil { // #nosec G703 -- path built from the user-owned datadir flag by design //nolint:gosec
+		if fingerprintShapeOK(string(raw)) {
+			return string(raw), nil
+		}
+		malformed = true
 	}
-	return wm.Fingerprint(), nil
+	state := "missing"
+	if malformed {
+		state = "malformed"
+	}
+	return "", fmt.Errorf("wallet.fingerprint is %s under %s; "+
+		"set OTEDAMA_WALLET_PASSPHRASE to verify against wallet.dat directly", state, dataDir)
+}
+
+// fingerprintShapeOK reports whether s has exactly the shape lightning.Fingerprint
+// writes: eight lowercase hexadecimal characters (four bytes). Keeping this
+// check at the read boundary prevents arbitrary sidecar bytes from reaching
+// terminal output or the constant-time comparison.
+func fingerprintShapeOK(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for _, c := range s {
+		if ('0' > c || c > '9') && ('a' > c || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // cmdWalletChangePassphrase implements `otedama wallet change-passphrase`:
