@@ -2086,12 +2086,13 @@ func TestRunArbitrationLoop_HoldMetrics(t *testing.T) {
 	m := newEngineMetrics(metrics.NewRegistry())
 
 	opts := arbitrationLoopOpts{
-		devRefs:   devRefs,
-		streamsMu: mu,
-		streamMap: streamMap,
-		quoteCh:   quoteCh,
-		metrics:   m,
-		log:       func(_, _ string) {},
+		devRefs:       devRefs,
+		streamsMu:     mu,
+		streamMap:     streamMap,
+		quoteCh:       quoteCh,
+		metrics:       m,
+		log:           func(_, _ string) {},
+		hysteresisPct: 0.05,
 	}
 
 	done := make(chan struct{})
@@ -3156,5 +3157,66 @@ func TestQuoteFreshness(t *testing.T) {
 				t.Errorf("quoteFreshness(%v, %v) = %v, want %v", tc.at, now, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestArbitrationTick_ZeroHysteresisSwitchesOnAnyImprovement pins the
+// arbitration.Input contract ("0.0 means switch at any improvement") at the
+// engine wiring boundary. The resolved configuration may legitimately carry
+// an explicit zero; replacing that zero with the 5% default would silently
+// suppress profitable switches the user asked to allow.
+func TestArbitrationTick_ZeroHysteresisSwitchesOnAnyImprovement(t *testing.T) {
+	cfg, origins := config.ResolveWithOrigins(&config.Config{}, map[string]string{
+		"OTEDAMA_ARBITRATION_HYSTERESIS_PCT": "0",
+	}, &config.FlagValues{})
+	if cfg.ArbitrationHysteresisPct != 0 || origins.ArbitrationHysteresisPct != config.OriginEnv {
+		t.Fatalf("env explicit zero resolved to (%v, %v), want (0, env)", cfg.ArbitrationHysteresisPct, origins.ArbitrationHysteresisPct)
+	}
+
+	mu := &sync.Mutex{}
+	streamMap := map[string]arbitration.Stream{
+		"mining.a:cpu-0": {
+			ID:              "mining.a",
+			AcceptsFamilies: []hal.Family{hal.FamilyCPU},
+			YieldPerDevice:  map[string]arbitration.Yield{"cpu-0": {SatsPerSecond: 100, Confidence: 1}},
+			DefaultYield:    arbitration.Yield{SatsPerSecond: 100, Confidence: 1},
+		},
+		"mining.b:cpu-0": {
+			ID:              "mining.b",
+			AcceptsFamilies: []hal.Family{hal.FamilyCPU},
+			YieldPerDevice:  map[string]arbitration.Yield{"cpu-0": {SatsPerSecond: 101, Confidence: 1}},
+			DefaultYield:    arbitration.Yield{SatsPerSecond: 101, Confidence: 1},
+		},
+	}
+	prev := &arbitration.Allocation{
+		Assignments: []arbitration.Assignment{{
+			DeviceID:      "cpu-0",
+			Stream:        "mining.a",
+			ExpectedYield: 100,
+		}},
+		TotalYield: 100,
+		Policy:     arbitration.PolicyMaximizeEarnings,
+	}
+	opts := arbitrationLoopOpts{
+		devRefs: []arbitration.DeviceRef{{
+			Identity:     hal.Identity{ID: "cpu-0", Family: hal.FamilyCPU},
+			Capabilities: hal.Capabilities{SHA256d: true},
+		}},
+		streamsMu:     mu,
+		streamMap:     streamMap,
+		metrics:       newEngineMetrics(metrics.NewRegistry()),
+		log:           func(_, _ string) {},
+		hysteresisPct: cfg.ArbitrationHysteresisPct,
+	}
+
+	alloc := arbitrationTick(&opts, map[string]time.Time{}, prev)
+	if len(alloc.Assignments) != 1 {
+		t.Fatalf("len(Assignments) = %d, want 1", len(alloc.Assignments))
+	}
+	if got := alloc.Assignments[0].Stream; got != "mining.b" {
+		t.Errorf("Stream = %q, want mining.b: zero hysteresis must allow the 1%% improvement", got)
+	}
+	if alloc.Assignments[0].SwitchedFromID != "mining.a" {
+		t.Errorf("SwitchedFromID = %q, want mining.a", alloc.Assignments[0].SwitchedFromID)
 	}
 }
