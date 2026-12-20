@@ -6,8 +6,10 @@ package rates
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -68,6 +70,9 @@ var defaultHashrateSources = []HashrateSource{
 			ghs, err := strconv.ParseFloat(string(b), 64)
 			if err != nil {
 				return 0, err
+			}
+			if math.IsNaN(ghs) || math.IsInf(ghs, 0) {
+				return 0, errors.New("non-finite plaintext hashrate")
 			}
 			return ghs * 1e9, nil
 		},
@@ -217,7 +222,7 @@ func (f *HashrateFetcher) fetchOne(ctx context.Context, src HashrateSource) (flo
 	if err != nil {
 		return 0, err
 	}
-	if v < minPlausibleHashrate || v > maxPlausibleHashrate {
+	if !(v >= minPlausibleHashrate && v <= maxPlausibleHashrate) {
 		return 0, fmt.Errorf("hashrate %e H/s outside plausibility band", v)
 	}
 	return v, nil

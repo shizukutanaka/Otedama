@@ -32,7 +32,7 @@ type arbitrationLoopOpts struct {
 	workers       []*miner.Worker
 	metrics       *engineMetrics // must not be nil
 	log           func(level, msg string)
-	hysteresisPct float64 // 0 uses defaultHysteresisPct
+	hysteresisPct float64 // 0 disables hysteresis; config.Defaults supplies the production default
 	minYield      float64 // 0 disables the per-device profitability floor
 
 	// powerWatts/powerPricePerKWh/rateSource, when all set, add a derived
@@ -114,9 +114,6 @@ func reconcileArbPauses(alloc *arbitration.Allocation, paused *pauseSet) {
 		}
 	}
 }
-
-// defaultHysteresisPct matches the default in config.Defaults().
-const defaultHysteresisPct = 0.05
 
 // streamStaleTimeout is how long a provider's quote remains usable after it
 // was generated. Providers re-quote every 30s (mining) / 60s (AI), so a
@@ -201,7 +198,7 @@ func arbitrationTick(opts *arbitrationLoopOpts, lastQuoteAt map[string]time.Time
 	}
 	opts.metrics.activeStreams.Set(float64(len(streams)))
 
-	margin := cmp.Or(opts.hysteresisPct, defaultHysteresisPct)
+	margin := opts.hysteresisPct
 	minYield := opts.minYield
 	if pf := opts.powerFloor(); pf > minYield {
 		minYield = pf
