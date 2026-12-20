@@ -6,6 +6,7 @@ package rates
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -200,5 +201,60 @@ func TestHashrateFetcher_RedirectRefused(t *testing.T) {
 
 	if err := f.Fetch(context.Background()); err == nil {
 		t.Fatal("Fetch should refuse to follow a redirect")
+	}
+}
+
+func TestHashrateFetcher_RejectsNonFinitePlainText(t *testing.T) {
+	for _, body := range []string{"NaN", "Inf", "-Inf"} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+
+			f := hashFetcherWith(t, []HashrateSource{{
+				Name: "fake-bci", URL: srv.URL,
+				extract: defaultHashrateSources[1].extract,
+			}})
+			if err := f.Fetch(context.Background()); err == nil {
+				t.Fatalf("Fetch with body %q succeeded; non-finite hashrate must be rejected", body)
+			}
+			if h, fresh := f.CurrentHashrate(); h != 0 || fresh {
+				t.Errorf("CurrentHashrate = (%v, %v); rejected response must not update cache", h, fresh)
+			}
+		})
+	}
+}
+
+// TestHashrateFetcher_NaNSourceCannotPoisonMedian reproduces the production
+// two-source shape: one valid in-band reading plus one plaintext NaN. Before
+// non-finite rejection, NaN sorted into the two-source median and poisoned
+// the cache even though the other endpoint was healthy.
+func TestHashrateFetcher_NaNSourceCannotPoisonMedian(t *testing.T) {
+	validSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(mempoolBody(9.3e20)))
+	}))
+	defer validSrv.Close()
+	nanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("NaN"))
+	}))
+	defer nanSrv.Close()
+
+	f := hashFetcherWith(t, []HashrateSource{
+		{Name: "fake-mempool", URL: validSrv.URL, extract: defaultHashrateSources[0].extract},
+		{Name: "fake-bci", URL: nanSrv.URL, extract: defaultHashrateSources[1].extract},
+	})
+	if err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch with one valid source should succeed: %v", err)
+	}
+	h, fresh := f.CurrentHashrate()
+	if !fresh {
+		t.Fatal("fresh = false after caching the valid source")
+	}
+	if math.IsNaN(h) {
+		t.Fatal("hashrate is NaN: malformed source poisoned the two-source median")
+	}
+	if h != 9.3e20 {
+		t.Errorf("hashrate = %e, want the surviving valid reading 9.3e20", h)
 	}
 }
